@@ -24,7 +24,11 @@ builder.Services.AddOpenApi(options =>
 
             GET /async/cancellable-wait runs for durationMs and checks the token between steps. cancelAfterMs fires that token without closing the browser.
 
-            GET /memory/scoped-buffer disposes the buffer with the scope. GET /memory/orphaned-buffer does not. GET /memory/string-concat and GET /memory/string-builder build the same text at different allocation cost.
+            GET /async/channel pushes a fast producer into a bounded Channel with a slow consumer. fullMode=wait slows the producer down. fullMode=dropOldest loses items without an error.
+
+            GET /async/timeout links the request token with CancelAfter and reports completed, timedOut or clientCancelled.
+
+            GET /memory/scoped-buffer disposes the buffer with the scope. GET /memory/orphaned-buffer does not. GET /memory/string-concat and GET /memory/string-builder build the same text at different allocation cost. GET /memory/pooled-buffer and GET /memory/new-buffer do the same for byte buffers.
             """;
         return Task.CompletedTask;
     });
@@ -157,6 +161,109 @@ app.MapGet("/async/cancellable-wait", async (
     .Produces<WorkResult>(StatusCodes.Status200OK)
     .ProducesValidationProblem(StatusCodes.Status400BadRequest);
 
+app.MapGet("/async/channel", async (
+        [Description("How many items the channel holds before it is full. Required. From 1 to 100. The guide uses 5.")] int capacity,
+        [Description("How many items the fast producer writes. Required. From 1 to 200. The guide uses 50.")] int items,
+        [Description("What a full channel does. wait stops the producer. dropOldest discards the oldest item without an error. Required.")] string fullMode,
+        CancellationToken requestAborted) =>
+    {
+        if (fullMode is not ("wait" or "dropOldest"))
+        {
+            return QueryProblems.Invalid(
+                "fullMode",
+                "fullMode must be wait or dropOldest. wait stops the producer at a full channel. dropOldest discards the oldest item.");
+        }
+
+        if (capacity is < 1 or > 100)
+        {
+            return QueryProblems.Invalid(
+                "capacity",
+                "capacity must be from 1 to 100. It is how many items the channel holds. The guide uses capacity=5.");
+        }
+
+        if (items is < 1 or > 200)
+        {
+            return QueryProblems.Invalid(
+                "items",
+                "items must be from 1 to 200. It is how many items the producer writes. The guide uses items=50.");
+        }
+
+        ChannelResult result = await ChannelLab.RunAsync(capacity, items, fullMode, requestAborted);
+        return Results.Ok(result);
+    })
+    .WithName("GetChannel")
+    .WithTags("Async")
+    .WithSummary("Push a fast producer into a bounded channel with a slow consumer")
+    .WithDescription(
+        "The producer writes without delay. The consumer spends 10 milliseconds on each item. " +
+        "fullMode=wait keeps dropped at 0 and consumed equal to items, and producerWaits shows how often the producer had to stop. " +
+        "fullMode=dropOldest never stops the producer, and dropped counts the items the channel discarded while the response is still 200.")
+    .Produces<ChannelResult>(StatusCodes.Status200OK)
+    .ProducesValidationProblem(StatusCodes.Status400BadRequest);
+
+app.MapGet("/async/timeout", async (
+        [Description("How long the work takes, in milliseconds. Required. From 1 to 10000.")] int durationMs,
+        [Description("Give up on the work after this many milliseconds. Required. From 1 to 10000.")] int timeoutMs,
+        [Description("Simulate the caller hanging up this many milliseconds after the call starts. Optional. From 1 to 10000.")] int? clientCancelAfterMs,
+        CancellationToken requestAborted) =>
+    {
+        if (durationMs is < 1 or > 10000)
+        {
+            return QueryProblems.Invalid(
+                "durationMs",
+                "durationMs must be from 1 to 10000. It is the length of the work in milliseconds. Example: durationMs=400.");
+        }
+
+        if (timeoutMs is < 1 or > 10000)
+        {
+            return QueryProblems.Invalid(
+                "timeoutMs",
+                "timeoutMs must be from 1 to 10000. The work is cancelled that many milliseconds after the call starts.");
+        }
+
+        if (clientCancelAfterMs is < 1 or > 10000)
+        {
+            return QueryProblems.Invalid(
+                "clientCancelAfterMs",
+                "clientCancelAfterMs must be from 1 to 10000 when it is sent. It simulates the caller hanging up. Omit it for a normal call.");
+        }
+
+        // clientGone follows RequestAborted. clientCancelAfterMs fires it as if the caller had closed the connection.
+        using CancellationTokenSource clientGone = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+        if (clientCancelAfterMs is int hangUpMs)
+        {
+            clientGone.CancelAfter(hangUpMs);
+        }
+
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(clientGone.Token);
+        timeout.CancelAfter(timeoutMs);
+
+        Stopwatch clock = Stopwatch.StartNew();
+        try
+        {
+            await Task.Delay(durationMs, timeout.Token);
+            return Results.Ok(new TimeoutResult("completed", clock.ElapsedMilliseconds));
+        }
+        catch (OperationCanceledException) when (clientGone.IsCancellationRequested)
+        {
+            // With a real disconnect nobody reads this body. The point is to stop the work and not log it as a timeout.
+            return Results.Ok(new TimeoutResult("clientCancelled", clock.ElapsedMilliseconds));
+        }
+        catch (OperationCanceledException)
+        {
+            return Results.Ok(new TimeoutResult("timedOut", clock.ElapsedMilliseconds));
+        }
+    })
+    .WithName("GetTimeout")
+    .WithTags("Async")
+    .WithSummary("Stop the work on a timeout or when the caller goes away, and say which one happened")
+    .WithDescription(
+        "Links RequestAborted with CancelAfter(timeoutMs). " +
+        "durationMs=100 and timeoutMs=2000 returns completed. durationMs=4000 and timeoutMs=200 returns timedOut. " +
+        "clientCancelAfterMs=100 with a longer timeoutMs returns clientCancelled. The lab returns 200 for all three so the outcome can be read.")
+    .Produces<TimeoutResult>(StatusCodes.Status200OK)
+    .ProducesValidationProblem(StatusCodes.Status400BadRequest);
+
 app.MapGet("/memory/scoped-buffer", async (IServiceScopeFactory scopes, BufferTracker tracker) =>
     {
         await using (AsyncServiceScope scope = scopes.CreateAsyncScope())
@@ -237,9 +344,41 @@ app.MapGet("/memory/string-builder", (
     .WithTags("Memory")
     .WithSummary("Build the same string with a StringBuilder")
     .WithDescription(
-        "The builder grows one buffer and copies once at the end. " +
+        "The builder appends into internal chunks and copies the text once at the end. " +
         "length matches GET /memory/string-concat for the same partCount. allocatedBytes stays much lower.")
     .Produces<AllocationResult>(StatusCodes.Status200OK)
+    .ProducesValidationProblem(StatusCodes.Status400BadRequest);
+
+app.MapGet("/memory/pooled-buffer", (
+        [Description("Bytes each iteration needs. Required. From 1 to 65536. The guide uses 4096.")] int size,
+        [Description("How many times the buffer is rented, written and returned. Required. From 1 to 1000. The guide uses 100.")] int iterations) =>
+    {
+        IResult? invalid = BufferQuery.Validate(size, iterations);
+        return invalid ?? Results.Ok(PooledBuffers.Rent(size, iterations));
+    })
+    .WithName("GetPooledBuffer")
+    .WithTags("Memory")
+    .WithSummary("Rent a byte buffer from ArrayPool.Shared and return it every iteration")
+    .WithDescription(
+        "Return runs in finally with clearArray true. arrayLength can be larger than size, because the pool hands out power-of-two buckets. " +
+        "Compare allocatedBytes with GET /memory/new-buffer for the same size and iterations.")
+    .Produces<BufferAllocationResult>(StatusCodes.Status200OK)
+    .ProducesValidationProblem(StatusCodes.Status400BadRequest);
+
+app.MapGet("/memory/new-buffer", (
+        [Description("Bytes each iteration needs. Required. From 1 to 65536. The guide uses 4096.")] int size,
+        [Description("How many times a new buffer is allocated and written. Required. From 1 to 1000. The guide uses 100.")] int iterations) =>
+    {
+        IResult? invalid = BufferQuery.Validate(size, iterations);
+        return invalid ?? Results.Ok(PooledBuffers.Allocate(size, iterations));
+    })
+    .WithName("GetNewBuffer")
+    .WithTags("Memory")
+    .WithSummary("Allocate a new byte buffer every iteration")
+    .WithDescription(
+        "Every iteration is a new array for the garbage collector. " +
+        "allocatedBytes grows with size times iterations. GET /memory/pooled-buffer does the same work with far fewer bytes.")
+    .Produces<BufferAllocationResult>(StatusCodes.Status200OK)
     .ProducesValidationProblem(StatusCodes.Status400BadRequest);
 
 app.Run();
@@ -254,5 +393,24 @@ internal static class QueryProblems
             new Dictionary<string, string[]> { [name] = [message] },
             title: "The query is not valid.",
             detail: message);
+    }
+}
+
+internal static class BufferQuery
+{
+    public static IResult? Validate(int size, int iterations)
+    {
+        if (size is < 1 or > 65536)
+        {
+            return QueryProblems.Invalid(
+                "size",
+                "size must be from 1 to 65536. It is how many bytes each iteration needs. The guide uses size=4096.");
+        }
+
+        return iterations is < 1 or > 1000
+            ? QueryProblems.Invalid(
+                "iterations",
+                "iterations must be from 1 to 1000. It is how many buffers are used one after another. The guide uses iterations=100.")
+            : null;
     }
 }
